@@ -30,10 +30,10 @@ data class FamilyMemberEntity(
     tableName = "member_aliases",
     foreignKeys = [
         ForeignKey(
-  entity = FamilyMemberEntity::class,
-  parentColumns = ["member_id"],
-  childColumns = ["member_id"],
-  onDelete = ForeignKey.CASCADE
+            entity = FamilyMemberEntity::class,
+            parentColumns = ["member_id"],
+            childColumns = ["member_id"],
+            onDelete = ForeignKey.CASCADE
         )
     ],
     indices = [
@@ -52,10 +52,10 @@ data class MemberAliasEntity(
     tableName = "documents",
     foreignKeys = [
         ForeignKey(
-  entity = FamilyMemberEntity::class,
-  parentColumns = ["member_id"],
-  childColumns = ["member_id"],
-  onDelete = ForeignKey.CASCADE
+            entity = FamilyMemberEntity::class,
+            parentColumns = ["member_id"],
+            childColumns = ["member_id"],
+            onDelete = ForeignKey.CASCADE
         )
     ],
     indices = [
@@ -87,10 +87,10 @@ data class DocumentEntity(
     tableName = "document_attachments",
     foreignKeys = [
         ForeignKey(
-  entity = DocumentEntity::class,
-  parentColumns = ["doc_id"],
-  childColumns = ["doc_id"],
-  onDelete = ForeignKey.CASCADE
+            entity = DocumentEntity::class,
+            parentColumns = ["doc_id"],
+            childColumns = ["doc_id"],
+            onDelete = ForeignKey.CASCADE
         )
     ],
     indices = [
@@ -112,10 +112,10 @@ data class DocumentAttachmentEntity(
     tableName = "document_history",
     foreignKeys = [
         ForeignKey(
-  entity = DocumentEntity::class,
-  parentColumns = ["doc_id"],
-  childColumns = ["doc_id"],
-  onDelete = ForeignKey.CASCADE
+            entity = DocumentEntity::class,
+            parentColumns = ["doc_id"],
+            childColumns = ["doc_id"],
+            onDelete = ForeignKey.CASCADE
         )
     ],
     indices = [Index(value = ["doc_id"])]
@@ -130,4 +130,25 @@ data class DocumentHistoryEntity(
     @ColumnInfo(name = "old_expiry_date") val oldExpiryDate: String? = null,
     @ColumnInfo(name = "old_encrypted_path") val oldEncryptedPath: String,
     @ColumnInfo(name = "archived_at") val archivedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Append-only, hash-chained activity log. Each entry stores SHA-256(previousHash | fields), so any
+ * edit or deletion of an older row breaks the chain and is detected by [VaultRepository.verifyAuditChain].
+ */
+@Entity(
+    tableName = "audit_log",
+    indices = [Index(value = ["timestamp"])]
+)
+data class AuditLogEntity(
+    @PrimaryKey(autoGenerate = true)
+    @ColumnInfo(name = "log_id") val logId: Long = 0,
+    @ColumnInfo(name = "timestamp") val timestamp: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "actor") val actor: String,
+    @ColumnInfo(name = "action") val action: String,
+    @ColumnInfo(name = "entity_type") val entityType: String,
+    @ColumnInfo(name = "entity_id") val entityId: Long? = null,
+    @ColumnInfo(name = "details") val details: String,
+    @ColumnInfo(name = "prev_hash") val prevHash: String,
+    @ColumnInfo(name = "entry_hash") val entryHash: String
 )

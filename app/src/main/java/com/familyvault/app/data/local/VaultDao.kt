@@ -12,11 +12,21 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface VaultDao {
+    // ---- Members ----
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertFamilyMember(member: FamilyMemberEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertAlias(alias: MemberAliasEntity): Long
+    @Update
+    suspend fun updateFamilyMember(member: FamilyMemberEntity)
+
+    @Query("DELETE FROM family_members WHERE member_id = :memberId")
+    suspend fun deleteFamilyMember(memberId: Long)
+
+    @Query("SELECT * FROM family_members WHERE member_id = :memberId")
+    suspend fun getFamilyMember(memberId: Long): FamilyMemberEntity?
+
+    @Query("SELECT * FROM family_members WHERE canonical_name = :name COLLATE NOCASE LIMIT 1")
+    suspend fun findMemberByCanonicalName(name: String): FamilyMemberEntity?
 
     @Query("SELECT * FROM family_members ORDER BY canonical_name ASC")
     fun observeAllFamilyMembers(): Flow<List<FamilyMemberEntity>>
@@ -24,30 +34,118 @@ interface VaultDao {
     @Query("SELECT * FROM family_members")
     suspend fun getAllFamilyMembersOnce(): List<FamilyMemberEntity>
 
+    // ---- Aliases ----
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAlias(alias: MemberAliasEntity): Long
+
     @Query("SELECT member_id FROM member_aliases WHERE alias_normalized = :normalizedAlias LIMIT 1")
     suspend fun findMemberIdByAlias(normalizedAlias: String): Long?
 
+    @Query("SELECT * FROM member_aliases")
+    suspend fun getAllAliasesOnce(): List<MemberAliasEntity>
+
+    // ---- Documents ----
     @Query("SELECT * FROM documents ORDER BY updated_at DESC")
     fun observeAllDocuments(): Flow<List<DocumentEntity>>
+
+    @Query("SELECT * FROM documents")
+    suspend fun getAllDocumentsOnce(): List<DocumentEntity>
+
+    @Query("SELECT * FROM documents WHERE doc_id = :docId")
+    suspend fun getDocument(docId: Long): DocumentEntity?
 
     @Query("SELECT * FROM documents WHERE member_id = :memberId AND doc_sub_type = :subType LIMIT 1")
     suspend fun findExistingDocumentBySubType(memberId: Long, subType: String): DocumentEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM documents WHERE member_id = :memberId ORDER BY doc_category, doc_sub_type")
+    fun observeDocumentsForMember(memberId: Long): Flow<List<DocumentEntity>>
+
+    @Query("SELECT * FROM documents WHERE member_id = :memberId")
+    suspend fun getDocumentsForMemberOnce(memberId: Long): List<DocumentEntity>
+
+    @Query("SELECT * FROM documents WHERE expiry_date IS NOT NULL AND expiry_date != ''")
+    suspend fun getDocumentsWithExpiryOnce(): List<DocumentEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertDocument(document: DocumentEntity): Long
 
     @Update
     suspend fun updateDocument(document: DocumentEntity)
 
+    @Query("DELETE FROM documents WHERE doc_id = :docId")
+    suspend fun deleteDocument(docId: Long)
+
+    // ---- Attachments ----
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAttachment(attachment: DocumentAttachmentEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM document_attachments WHERE doc_id = :docId ORDER BY file_role, page_order")
+    fun observeAttachmentsForDocument(docId: Long): Flow<List<DocumentAttachmentEntity>>
+
+    @Query("SELECT * FROM document_attachments WHERE doc_id = :docId")
+    suspend fun getAttachmentsForDocumentOnce(docId: Long): List<DocumentAttachmentEntity>
+
+    @Query("SELECT * FROM document_attachments")
+    suspend fun getAllAttachmentsOnce(): List<DocumentAttachmentEntity>
+
+    @Query("UPDATE document_attachments SET file_role = :newRole WHERE doc_id = :docId AND file_role = :currentRole")
+    suspend fun relabelAttachments(docId: Long, currentRole: String, newRole: String)
+
+    // ---- History ----
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertDocumentHistory(history: DocumentHistoryEntity): Long
 
-    @Query("SELECT * FROM documents WHERE member_id = :memberId ORDER BY doc_category, doc_sub_type")
-    fun observeDocumentsForMember(memberId: Long): Flow<List<DocumentEntity>>
+    @Query("SELECT * FROM document_history WHERE doc_id = :docId ORDER BY version_number DESC")
+    fun observeHistoryForDocument(docId: Long): Flow<List<DocumentHistoryEntity>>
 
+    @Query("SELECT * FROM document_history")
+    suspend fun getAllHistoryOnce(): List<DocumentHistoryEntity>
+
+    // ---- Audit log ----
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAuditLog(entry: AuditLogEntity): Long
+
+    @Query("SELECT * FROM audit_log ORDER BY log_id DESC LIMIT 1")
+    suspend fun getLatestAuditLog(): AuditLogEntity?
+
+    @Query("SELECT * FROM audit_log ORDER BY log_id DESC LIMIT :limit")
+    fun observeRecentAuditLog(limit: Int): Flow<List<AuditLogEntity>>
+
+    @Query("SELECT * FROM audit_log ORDER BY log_id ASC")
+    suspend fun getAuditLogAscending(): List<AuditLogEntity>
+
+    // ---- Restore helpers ----
+    @Query("DELETE FROM document_history")
+    suspend fun clearHistory()
+
+    @Query("DELETE FROM document_attachments")
+    suspend fun clearAttachments()
+
+    @Query("DELETE FROM documents")
+    suspend fun clearDocuments()
+
+    @Query("DELETE FROM member_aliases")
+    suspend fun clearAliases()
+
+    @Query("DELETE FROM family_members")
+    suspend fun clearMembers()
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertMembers(rows: List<FamilyMemberEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAliases(rows: List<MemberAliasEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertDocuments(rows: List<DocumentEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAttachments(rows: List<DocumentAttachmentEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertHistories(rows: List<DocumentHistoryEntity>)
+
+    // ---- Housekeeping ----
     @Query("DELETE FROM family_members WHERE canonical_name = 'Self Profile (Test)'")
     suspend fun cleanupSprint1TestProfile()
 
@@ -55,45 +153,36 @@ interface VaultDao {
     suspend fun executeRawDocumentSearch(query: SupportSQLiteQuery): List<DocumentEntity>
 }
 
-suspend fun VaultDao.upsertDocumentWithVersionAudit(incoming: DocumentEntity): Pair<Long, String> {
-    val existing = findExistingDocumentBySubType(incoming.memberId, incoming.docSubType)
-    if (existing == null) {
-        val id = insertDocument(incoming)
-        return Pair(id, "Inserted v1 (${incoming.docSubType})")
+/**
+ * Full-text search. User input is always passed as a bound parameter (the previous version
+ * concatenated it into SQL, which allowed SQL injection through the search box).
+ */
+suspend fun VaultDao.searchDocuments(searchTerm: String): List<DocumentEntity> {
+    val term = searchTerm.trim()
+    if (term.isEmpty()) return emptyList()
+    if (term.length >= 3) {
+        try {
+            val ftsQuery = "\"" + term.replace("\"", "\"\"") + "\""
+            val result = executeRawDocumentSearch(
+                SimpleSQLiteQuery(
+                    "SELECT d.* FROM documents d INNER JOIN documents_fts fts ON d.doc_id = fts.rowid " +
+                        "WHERE documents_fts MATCH ? ORDER BY d.updated_at DESC",
+                    arrayOf<Any>(ftsQuery)
+                )
+            )
+            if (result.isNotEmpty()) return result
+        } catch (_: Throwable) {
+            // FTS table missing or tokenizer unsupported: fall through to LIKE search.
+        }
     }
-    return if (existing.documentNumber.equals(incoming.documentNumber, ignoreCase = true)) {
-        val updated = incoming.copy(
-  docId = existing.docId,
-  versionNumber = existing.versionNumber,
-  updatedAt = System.currentTimeMillis()
+    val escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    val like = "%$escaped%"
+    return executeRawDocumentSearch(
+        SimpleSQLiteQuery(
+            "SELECT * FROM documents WHERE name_on_document LIKE ? ESCAPE '\\' OR document_number LIKE ? ESCAPE '\\' " +
+                "OR doc_sub_type LIKE ? ESCAPE '\\' OR issuing_authority LIKE ? ESCAPE '\\' " +
+                "OR raw_extracted_text LIKE ? ESCAPE '\\' ORDER BY updated_at DESC",
+            arrayOf<Any>(like, like, like, like, like)
         )
-        updateDocument(updated)
-        Pair(existing.docId, "Updated existing ${incoming.docSubType}")
-    } else {
-        insertDocumentHistory(
-  DocumentHistoryEntity(
-      docId = existing.docId,
-      versionNumber = existing.versionNumber,
-      oldDocumentNumber = existing.documentNumber,
-      oldIssueDate = existing.issueDate,
-      oldExpiryDate = existing.expiryDate,
-      oldEncryptedPath = "vault_archive_v${existing.versionNumber}"
-  )
-        )
-        val newVersion = existing.versionNumber + 1
-        updateDocument(incoming.copy(docId = existing.docId, versionNumber = newVersion, updatedAt = System.currentTimeMillis()))
-        Pair(existing.docId, "Archived v${existing.versionNumber} & Upgraded to v$newVersion")
-    }
-}
-
-suspend fun VaultDao.searchDocumentsFts5(searchTerm: String): List<DocumentEntity> {
-    val sanitized = searchTerm.replace("\"", "\"\"").trim()
-    if (sanitized.isEmpty()) return emptyList()
-    return try {
-        val sql = "SELECT d.* FROM documents d INNER JOIN documents_fts fts ON d.doc_id = fts.rowid WHERE documents_fts MATCH '\"$sanitized\"' ORDER BY d.updated_at DESC"
-        executeRawDocumentSearch(SimpleSQLiteQuery(sql))
-    } catch (_: Throwable) {
-        val fallbackSql = "SELECT * FROM documents WHERE raw_extracted_text LIKE '%$sanitized%' OR document_number LIKE '%$sanitized%' ORDER BY updated_at DESC"
-        executeRawDocumentSearch(SimpleSQLiteQuery(fallbackSql))
-    }
+    )
 }
