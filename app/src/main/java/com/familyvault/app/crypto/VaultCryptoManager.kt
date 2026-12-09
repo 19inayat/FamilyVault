@@ -15,6 +15,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** Thrown when the vault key exists but can no longer be used. The vault is never wiped automatically. */
+class VaultKeyUnavailableException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * Hardware-backed (Android Keystore) AES-256-GCM key that wraps the SQLCipher passphrase and
+ * encrypts every scanned page stored on disk.
+ *
+ * Blob format: [1-byte IV length][IV][ciphertext + 128-bit GCM tag].
+ */
 class VaultCryptoManager(context: Context) {
 
     private val appContext = context.applicationContext
@@ -27,20 +36,20 @@ class VaultCryptoManager(context: Context) {
 
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-  KEY_ALIAS,
-  KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
-  .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-  .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-  .setKeySize(256)
-  .setRandomizedEncryptionRequired(true)
-  .build()
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
 
         keyGenerator.init(spec)
         return keyGenerator.generateKey()
     }
 
-    private fun encryptWithHardwareKey(plainBytes: ByteArray, associatedData: ByteArray): ByteArray {
+    fun encryptBytes(plainBytes: ByteArray, associatedData: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateHardwareSecretKey())
         cipher.updateAAD(associatedData)
@@ -54,54 +63,71 @@ class VaultCryptoManager(context: Context) {
         return combined
     }
 
-    private fun decryptWithHardwareKey(combined: ByteArray, associatedData: ByteArray): ByteArray {
+    fun decryptBytes(combined: ByteArray, associatedData: ByteArray): ByteArray {
+        require(combined.isNotEmpty()) { "Empty ciphertext" }
         val ivSize = combined[0].toInt() and 0xFF
+        require(ivSize in 12..16 && combined.size > 1 + ivSize) { "Corrupt ciphertext header" }
         val iv = combined.copyOfRange(1, 1 + ivSize)
         val cipherBytes = combined.copyOfRange(1 + ivSize, combined.size)
 
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        val spec = GCMParameterSpec(GCM_TAG_BITS, iv)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateHardwareSecretKey(), spec)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateHardwareSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
         cipher.updateAAD(associatedData)
         return cipher.doFinal(cipherBytes)
     }
 
-    fun getOrCreateDatabasePassphrase(): ByteArray {
+    /**
+     * Returns the SQLCipher passphrase. A new one is only created on a genuinely fresh install
+     * (no wrapped passphrase AND no database file). Any other failure is reported instead of
+     * silently replacing the key, which previously destroyed the vault.
+     */
+    fun getOrCreateDatabasePassphrase(databaseFile: File): ByteArray {
         val existingB64 = prefs.getString(ENCRYPTED_DB_PASS_KEY, null)
         if (existingB64 != null) {
-  try {
-      val combined = Base64.decode(existingB64, Base64.NO_WRAP)
-      return decryptWithHardwareKey(combined, DB_AAD)
-  } catch (_: Throwable) {
-      prefs.edit().remove(ENCRYPTED_DB_PASS_KEY).commit()
-  }
+            try {
+                return decryptBytes(Base64.decode(existingB64, Base64.NO_WRAP), DB_AAD)
+            } catch (t: Throwable) {
+                throw VaultKeyUnavailableException(
+                    "The vault key could not be unlocked by this device's secure hardware.", t
+                )
+            }
+        }
+        if (databaseFile.exists()) {
+            throw VaultKeyUnavailableException("A vault database exists but its key is missing.")
         }
 
         val newPassphrase = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val encrypted = encryptWithHardwareKey(newPassphrase, DB_AAD)
+        val encrypted = encryptBytes(newPassphrase, DB_AAD)
         prefs.edit()
-  .putString(ENCRYPTED_DB_PASS_KEY, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-  .commit()
+            .putString(ENCRYPTED_DB_PASS_KEY, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .commit()
         return newPassphrase
     }
 
-    fun encryptStreamToVaultFile(
-        inputStream: InputStream,
-        destinationFile: File,
-        associatedData: String
-    ): String {
-        val rawBytes = inputStream.readBytes()
-        val digest = MessageDigest.getInstance("SHA-256").digest(rawBytes)
-        val encryptedBytes = encryptWithHardwareKey(rawBytes, associatedData.toByteArray())
-        destinationFile.writeBytes(encryptedBytes)
-        return digest.joinToString("") { "%02x".format(it) }
+    /** Only used by the explicit, user-confirmed "reset vault" action. */
+    fun discardDatabasePassphrase() {
+        prefs.edit().remove(ENCRYPTED_DB_PASS_KEY).commit()
     }
 
-    fun openDecryptedStream(encryptedFile: File, associatedData: String): InputStream {
-        val encryptedBytes = encryptedFile.readBytes()
-        val decryptedBytes = decryptWithHardwareKey(encryptedBytes, associatedData.toByteArray())
-        return ByteArrayInputStream(decryptedBytes)
+    fun encryptBytesToVaultFile(rawBytes: ByteArray, destinationFile: File, associatedData: String): String {
+        val encryptedBytes = encryptBytes(rawBytes, associatedData.toByteArray())
+        val tmp = File(destinationFile.parentFile, destinationFile.name + ".tmp")
+        tmp.writeBytes(encryptedBytes)
+        if (!tmp.renameTo(destinationFile)) {
+            tmp.delete()
+            throw IllegalStateException("Could not write ${destinationFile.name}")
+        }
+        return sha256Hex(rawBytes)
     }
+
+    fun encryptStreamToVaultFile(inputStream: InputStream, destinationFile: File, associatedData: String): String =
+        encryptBytesToVaultFile(inputStream.readBytes(), destinationFile, associatedData)
+
+    fun readDecryptedBytes(encryptedFile: File, associatedData: String): ByteArray =
+        decryptBytes(encryptedFile.readBytes(), associatedData.toByteArray())
+
+    fun openDecryptedStream(encryptedFile: File, associatedData: String): InputStream =
+        ByteArrayInputStream(readDecryptedBytes(encryptedFile, associatedData))
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -111,5 +137,11 @@ class VaultCryptoManager(context: Context) {
         private const val PREFS_FILE = "family_vault_secure_prefs"
         private const val ENCRYPTED_DB_PASS_KEY = "wrapped_sqlcipher_pass_v2"
         private val DB_AAD = "SQLCipher_FamilyVault_v2".toByteArray()
+
+        /** AAD used for scanned page files (must match existing files on devices). */
+        const val SCAN_AAD = "VaultScan_v2"
+
+        fun sha256Hex(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     }
 }
