@@ -6,6 +6,16 @@ stores it encrypted on the phone.
 
 ## Features
 - **Scan & parse** 40+ national and Karnataka IDs/certificates; manual entry also works.
+- **Folder import** (Add tab > "Import existing documents folder"): pick a folder with one sub-folder
+  per member (e.g. `Family/Siraj`, `Family/Ayesha`). Photos and PDFs are read in the background
+  (WorkManager, survives closing the app) with EXIF-aware decoding, auto-rotation, two OCR passes and
+  per-field validation. Every result gets a confidence score; hard-to-read ones are marked "Check"
+  with a preview. Nothing is saved until you review it, and re-scans skip files already imported
+  (SHA-256 of the original file). Front/back scans of the same card become pages of one document.
+- **Near-duplicate names**: folders or members spelled differently (Siraj / Seeraj / Seraj / Siraaj,
+  Mohd / Mohammed, Ayesha / Aisha) are detected with phonetic + edit-distance matching. The app asks
+  before moving anything, remembers the spelling you merged, and the Members tab offers to merge
+  existing look-alike members.
 - **Members**: add, rename (old spelling kept as an alias), set relationship/blood group, delete.
 - **Documents**: view details and decrypted scanned pages, edit, delete, automatic versioning when a
   document number changes (old pages kept as "older versions").

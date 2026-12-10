@@ -16,9 +16,10 @@ import java.io.File
         DocumentEntity::class,
         DocumentAttachmentEntity::class,
         DocumentHistoryEntity::class,
-        AuditLogEntity::class
+        AuditLogEntity::class,
+        ImportSourceEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VaultDatabase : RoomDatabase() {
@@ -50,6 +51,23 @@ abstract class VaultDatabase : RoomDatabase() {
             }
         }
 
+        /** v2 -> v3: remembers which original files were imported (folder import de-duplication). */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `import_sources` (" +
+                        "`source_id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`source_sha256` TEXT NOT NULL, " +
+                        "`doc_id` INTEGER NOT NULL, " +
+                        "`relative_path` TEXT NOT NULL, " +
+                        "`imported_at` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`doc_id`) REFERENCES `documents`(`doc_id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_import_sources_doc_id` ON `import_sources` (`doc_id`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_import_sources_source_sha256` ON `import_sources` (`source_sha256`)")
+            }
+        }
+
         /**
          * Opens the encrypted database. Failures are thrown to the caller; the database is never
          * deleted automatically (the previous build silently wiped the vault on any open error).
@@ -60,7 +78,7 @@ abstract class VaultDatabase : RoomDatabase() {
             val factory = SupportOpenHelperFactory(passphraseBytes.copyOf())
             return Room.databaseBuilder(appContext, VaultDatabase::class.java, DB_NAME)
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(FtsBootstrapCallback())
                 .build()
                 .also { db -> db.openHelper.writableDatabase }
@@ -71,6 +89,7 @@ abstract class VaultDatabase : RoomDatabase() {
             val appContext = context.applicationContext
             appContext.deleteDatabase(DB_NAME)
             File(appContext.filesDir, VAULT_SCAN_DIR).deleteRecursively()
+            com.familyvault.app.importer.ImportStagingStore.wipe(appContext)
         }
 
         const val VAULT_SCAN_DIR = "vault_encrypted_scans"

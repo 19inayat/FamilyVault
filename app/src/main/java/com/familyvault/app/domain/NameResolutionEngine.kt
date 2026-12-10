@@ -160,6 +160,17 @@ object NameResolutionEngine {
   }
         }
 
+        // Second opinion from the Indian-spelling-aware matcher (Siraj / Seeraj / Seraj / Siraaj).
+        for (member in existingMembers) {
+  val m = NameSimilarity.compare(extractedRawName, member.canonicalName) ?: continue
+  if (m.score >= NameSimilarity.SUGGEST_THRESHOLD && m.score > bestJaroWinkler) {
+      bestJaroWinkler = m.score
+      bestCandidate = member
+      bestEditDistance = levenshteinDistance(inputSortedTokens, member.sortedTokens)
+      bestReason = "${m.reason} (${(m.score * 100).toInt()}% similar)"
+  }
+        }
+
         if (bestCandidate != null) {
   return NameResolutionResult.MinimalMismatchAlert(
       candidateMember = bestCandidate,

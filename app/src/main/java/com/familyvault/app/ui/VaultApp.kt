@@ -40,6 +40,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 fun VaultApp(activity: MainActivity, repo: VaultRepository, onLock: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.ADD) }
+    var importing by rememberSaveable { mutableStateOf(false) }
     val draft = remember { ScanDraft() }
     // Unsaved scanned pages are deleted from disk when the vault locks.
     DisposableEffect(Unit) {
@@ -49,7 +50,7 @@ fun VaultApp(activity: MainActivity, repo: VaultRepository, onLock: () -> Unit) 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("FamilyVault • ${tab.label}") },
+                title = { Text(if (importing) "FamilyVault • Import" else "FamilyVault • ${tab.label}") },
                 actions = { TextButton(onClick = onLock) { Text("Lock") } }
             )
         },
@@ -58,7 +59,7 @@ fun VaultApp(activity: MainActivity, repo: VaultRepository, onLock: () -> Unit) 
                 Tab.values().forEach { t ->
                     NavigationBarItem(
                         selected = tab == t,
-                        onClick = { tab = t },
+                        onClick = { tab = t; importing = false },
                         icon = { Icon(t.icon, contentDescription = t.label) },
                         label = { Text(t.label) }
                     )
@@ -67,8 +68,10 @@ fun VaultApp(activity: MainActivity, repo: VaultRepository, onLock: () -> Unit) 
         }
     ) { pad ->
         val modifier = Modifier.padding(pad)
-        when (tab) {
-            Tab.ADD -> ScanScreen(activity, repo, draft, modifier)
+        if (importing) {
+            ImportScreen(activity, repo, modifier, onClose = { importing = false })
+        } else when (tab) {
+            Tab.ADD -> ScanScreen(activity, repo, draft, modifier, onImportFolder = { importing = true })
             Tab.MEMBERS -> MembersScreen(repo, modifier)
             Tab.SEARCH -> SearchScreen(repo, modifier)
             Tab.ACTIVITY -> ActivityScreen(repo, modifier)

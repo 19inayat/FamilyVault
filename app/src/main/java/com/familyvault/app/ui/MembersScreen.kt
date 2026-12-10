@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -27,12 +29,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.familyvault.app.data.VaultRepository
 import com.familyvault.app.data.local.DocumentEntity
 import com.familyvault.app.data.local.FamilyMemberEntity
 import com.familyvault.app.domain.ExpiryDates
+import com.familyvault.app.domain.NameSimilarity
 import kotlinx.coroutines.launch
 
 @Composable
@@ -47,6 +51,12 @@ fun MembersScreen(repo: VaultRepository, modifier: Modifier) {
     var openDoc by remember { mutableStateOf<DocumentEntity?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    val context = LocalContext.current
+    val mergePrefs = remember { context.getSharedPreferences("member_merge", android.content.Context.MODE_PRIVATE) }
+    var dismissedPairs by remember { mutableStateOf(mergePrefs.getStringSet("not_same", emptySet()).orEmpty()) }
+    var merging by remember { mutableStateOf<Pair<FamilyMemberEntity, FamilyMemberEntity>?>(null) } // from -> into
+    val duplicatePairs = remember(members, dismissedPairs) { possibleDuplicates(members, dismissedPairs) }
+
     val selected = members.firstOrNull { it.memberId == selectedId }
     BackHandler(enabled = selected != null) { selectedId = null }
 
@@ -57,6 +67,26 @@ fun MembersScreen(repo: VaultRepository, modifier: Modifier) {
                 Button(onClick = { addingMember = true }, modifier = Modifier.fillMaxWidth()) { Text("Add family member") }
             }
             if (members.isEmpty()) item { Text("No members yet. Scan a document or add a member.") }
+            items(duplicatePairs, key = { "dup-${it.a.memberId}-${it.b.memberId}" }) { pair ->
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Same person?", fontWeight = FontWeight.Bold)
+                        Text(
+                            "\"${pair.a.canonicalName}\" and \"${pair.b.canonicalName}\" look alike (${pair.reason.lowercase()}, ${(pair.score * 100).toInt()}%).",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(onClick = { merging = pair.b to pair.a }) { Text("Keep ${pair.a.canonicalName}") }
+                            Button(onClick = { merging = pair.a to pair.b }) { Text("Keep ${pair.b.canonicalName}") }
+                        }
+                        TextButton(onClick = {
+                            val next = dismissedPairs + pairKey(pair.a, pair.b)
+                            mergePrefs.edit().putStringSet("not_same", next).apply()
+                            dismissedPairs = next
+                        }) { Text("Different people") }
+                    }
+                }
+            }
             items(members, key = { it.memberId }) { m ->
                 val count = docs.count { it.memberId == m.memberId }
                 OutlinedCard(Modifier.fillMaxWidth().clickable { selectedId = m.memberId }) {
@@ -138,6 +168,22 @@ fun MembersScreen(repo: VaultRepository, modifier: Modifier) {
             onDismiss = { deletingMember = null }
         )
     }
+    merging?.let { (from, into) ->
+        val count = docs.count { it.memberId == from.memberId }
+        ConfirmDialog(
+            title = "Merge into ${into.canonicalName}?",
+            message = "All $count document(s) of ${from.canonicalName} move to ${into.canonicalName}. " +
+                "\"${from.canonicalName}\" is remembered as another spelling, so future scans with that name go to ${into.canonicalName} automatically.",
+            confirmLabel = "Merge",
+            onConfirm = {
+                merging = null
+                scope.launch {
+                    error = try { repo.mergeMembers(from, into); null } catch (t: Throwable) { t.localizedMessage }
+                }
+            },
+            onDismiss = { merging = null }
+        )
+    }
     openDoc?.let { d ->
         DocumentDetailDialog(repo, d, members.firstOrNull { it.memberId == d.memberId }?.canonicalName ?: "?") { openDoc = null }
     }
@@ -163,4 +209,20 @@ private fun MemberDialog(existing: FamilyMemberEntity?, onDismiss: () -> Unit, o
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+private data class DuplicatePair(val a: FamilyMemberEntity, val b: FamilyMemberEntity, val score: Double, val reason: String)
+
+private fun pairKey(a: FamilyMemberEntity, b: FamilyMemberEntity) =
+    "${minOf(a.memberId, b.memberId)}-${maxOf(a.memberId, b.memberId)}"
+
+private fun possibleDuplicates(members: List<FamilyMemberEntity>, dismissed: Set<String>): List<DuplicatePair> {
+    val out = mutableListOf<DuplicatePair>()
+    for (i in members.indices) for (j in i + 1 until members.size) {
+        val a = members[i]; val b = members[j]
+        if (pairKey(a, b) in dismissed) continue
+        val m = NameSimilarity.compare(a.canonicalName, b.canonicalName) ?: continue
+        if (m.score >= NameSimilarity.SUGGEST_THRESHOLD) out += DuplicatePair(a, b, m.score, m.reason)
+    }
+    return out.sortedByDescending { it.score }.take(5)
 }
