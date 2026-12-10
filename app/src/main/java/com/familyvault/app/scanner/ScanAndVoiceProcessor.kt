@@ -6,12 +6,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import com.familyvault.app.crypto.VaultCryptoManager
 import com.familyvault.app.domain.DocumentParserEngine
+import com.familyvault.app.domain.NameResolutionEngine
 import com.familyvault.app.domain.ParsedDocumentPayload
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -19,6 +21,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -43,7 +46,9 @@ data class ScanExecutionResult(
     val attachments: List<EncryptedPageAttachment>,
     val encryptedFilePath: String,
     val sha256Hash: String,
-    val qrVerified: Boolean
+    val qrVerified: Boolean,
+    val ocrConfidence: Double? = null,
+    val textLength: Int = 0
 )
 
 object ScanAndVoiceProcessor {
@@ -63,62 +68,89 @@ object ScanAndVoiceProcessor {
         cryptoManager: VaultCryptoManager
     ): ScanExecutionResult = processScannedDocumentPages(context, listOf(imageUri), cryptoManager)
 
+    /** Camera / gallery pages: decoded with EXIF orientation and memory-safe down-sampling. */
     suspend fun processScannedDocumentPages(
         context: Context,
         imageUris: List<Uri>,
         cryptoManager: VaultCryptoManager
+    ): ScanExecutionResult {
+        val appContext = context.applicationContext
+        return processPages(appContext, imageUris.size, { i -> PageDecoder.decodeImage(appContext, imageUris[i]) }, cryptoManager, "scan")
+    }
+
+    /**
+     * Shared OCR pipeline for the camera scanner and the folder import. Pages are loaded one at a
+     * time (so a 10-page PDF never sits in memory at once), auto-rotated, OCR'd in two passes,
+     * merged without near-duplicate lines, then re-encoded as WebP and encrypted into the vault.
+     */
+    suspend fun processPages(
+        context: Context,
+        pageCount: Int,
+        loadPage: (Int) -> Bitmap?,
+        cryptoManager: VaultCryptoManager,
+        filePrefix: String
     ): ScanExecutionResult = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val barcodeScanner = BarcodeScanning.getClient()
 
-        val allOrderedLines = LinkedHashSet<String>()
+        val allOrderedLines = mutableListOf<String>()
         val qrHints = mutableListOf<String>()
         val spatialHints = mutableListOf<String>()
         val encryptedAttachments = mutableListOf<EncryptedPageAttachment>()
         val vaultDir = File(appContext.filesDir, com.familyvault.app.data.local.VaultDatabase.VAULT_SCAN_DIR).apply { mkdirs() }
+        var confWeighted = 0.0
+        var confChars = 0
+        val stamp = System.currentTimeMillis()
 
-        for ((idx, uri) in imageUris.withIndex()) {
-            val rawBmp = appContext.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it)
-            } ?: continue
+        try {
+            for (idx in 0 until pageCount) {
+                val rawBmp = try { loadPage(idx) } catch (_: OutOfMemoryError) { null } ?: continue
+                val normBmp = scaleBitmap(rawBmp)
+                if (normBmp !== rawBmp) rawBmp.recycle()
 
-            val normBmp = scaleBitmap(rawBmp)
-            val grayBmp = createCrispGrayscaleBitmap(normBmp)
+                val page = recognizeBestOrientation(textRecognizer, normBmp)
+                val upright = if (page.rotation == 0) normBmp else rotate(normBmp, page.rotation)
 
-            val primaryOcr = textRecognizer.process(InputImage.fromBitmap(normBmp, 0)).awaitTask()
-            val grayOcr = textRecognizer.process(InputImage.fromBitmap(grayBmp, 0)).awaitTask()
+                val barcodes: List<Barcode> = try {
+                    barcodeScanner.process(InputImage.fromBitmap(upright, 0)).awaitTask()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                barcodes.mapNotNull { it.rawValue }.forEach { qrHints.add(decodeQrPayload(it)) }
 
-            val barcodes: List<Barcode> = try {
-                barcodeScanner.process(InputImage.fromBitmap(normBmp, 0)).awaitTask()
-            } catch (_: Throwable) {
-                emptyList()
+                spatialHints.addAll(page.hints)
+                mergeWithoutNearDuplicates(allOrderedLines, page.lines)
+                if (page.confidence != null) {
+                    confWeighted += page.confidence * page.charCount
+                    confChars += page.charCount
+                }
+
+                val out = ByteArrayOutputStream()
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                upright.compress(fmt, 90, out)
+                val destFile = File(vaultDir, "${filePrefix}_${stamp}_${System.nanoTime()}_p${idx + 1}.enc")
+                val sha = cryptoManager.encryptStreamToVaultFile(
+                    ByteArrayInputStream(out.toByteArray()),
+                    destFile,
+                    VaultCryptoManager.SCAN_AAD
+                )
+                encryptedAttachments.add(EncryptedPageAttachment(encryptedAttachments.size + 1, destFile.absolutePath, sha))
+                if (upright !== normBmp) upright.recycle()
+                normBmp.recycle()
             }
-            barcodes.mapNotNull { it.rawValue }.forEach { qrHints.add(decodeQrPayload(it)) }
-
-            val (pLines, pHints) = extractOrderedSpatialLines(primaryOcr)
-            val (gLines, gHints) = extractOrderedSpatialLines(grayOcr)
-
-            spatialHints.addAll(pHints)
-            spatialHints.addAll(gHints)
-            allOrderedLines.addAll(pLines)
-            allOrderedLines.addAll(gLines)
-
-            val out = ByteArrayOutputStream()
-            val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Bitmap.CompressFormat.WEBP_LOSSY
-            } else {
-                @Suppress("DEPRECATION")
-                Bitmap.CompressFormat.WEBP
-            }
-            normBmp.compress(fmt, 90, out)
-            val destFile = File(vaultDir, "scan_${System.currentTimeMillis()}_p${idx + 1}.enc")
-            val sha = cryptoManager.encryptStreamToVaultFile(
-                ByteArrayInputStream(out.toByteArray()),
-                destFile,
-                VaultCryptoManager.SCAN_AAD
-            )
-            encryptedAttachments.add(EncryptedPageAttachment(idx + 1, destFile.absolutePath, sha))
+        } catch (t: Throwable) {
+            // Never leave half-written encrypted pages behind.
+            encryptedAttachments.forEach { File(it.encryptedFilePath).delete() }
+            throw t
+        } finally {
+            try { textRecognizer.close() } catch (_: Throwable) {}
+            try { barcodeScanner.close() } catch (_: Throwable) {}
         }
 
         val fullMergedInput = buildString {
@@ -138,8 +170,79 @@ object ScanAndVoiceProcessor {
             attachments = encryptedAttachments,
             encryptedFilePath = firstAtt?.encryptedFilePath.orEmpty(),
             sha256Hash = firstAtt?.sha256Hash.orEmpty(),
-            qrVerified = qrHints.isNotEmpty()
+            qrVerified = qrHints.isNotEmpty(),
+            ocrConfidence = if (confChars > 0) confWeighted / confChars else null,
+            textLength = allOrderedLines.sumOf { it.length }
         )
+    }
+
+    private data class PageOcr(
+        val lines: List<String>,
+        val hints: List<String>,
+        val confidence: Double?,
+        val charCount: Int,
+        val rotation: Int
+    ) {
+        /** Readable characters weighted by how sure the recognizer was. */
+        val quality: Double get() = charCount * (confidence ?: 0.7)
+    }
+
+    /**
+     * Photos of documents are often sideways with no EXIF tag. If the upright pass reads little
+     * text, the other three orientations are tried and the best one wins. The winning orientation
+     * then gets a second, contrast-enhanced grayscale pass that rescues faint print.
+     */
+    private suspend fun recognizeBestOrientation(recognizer: TextRecognizer, bmp: Bitmap): PageOcr {
+        var best = ocrPass(recognizer, bmp, 0)
+        if (best.charCount < 60 || (best.confidence ?: 1.0) < 0.55) {
+            for (deg in intArrayOf(90, 270, 180)) {
+                val candidate = ocrPass(recognizer, bmp, deg)
+                if (candidate.quality > best.quality * 1.25) best = candidate
+            }
+        }
+        val gray = createCrispGrayscaleBitmap(bmp)
+        val grayPass = try { ocrPass(recognizer, gray, best.rotation) } finally { gray.recycle() }
+        val (primary, secondary) = if (grayPass.quality > best.quality) grayPass to best else best to grayPass
+        val merged = primary.lines.toMutableList()
+        mergeWithoutNearDuplicates(merged, secondary.lines)
+        return primary.copy(lines = merged, hints = (primary.hints + secondary.hints).distinct())
+    }
+
+    private suspend fun ocrPass(recognizer: TextRecognizer, bmp: Bitmap, rotation: Int): PageOcr {
+        val text = try {
+            recognizer.process(InputImage.fromBitmap(bmp, rotation)).awaitTask()
+        } catch (_: Throwable) {
+            return PageOcr(emptyList(), emptyList(), null, 0, rotation)
+        }
+        var weighted = 0.0
+        var chars = 0
+        var scoredChars = 0
+        for (block in text.textBlocks) for (line in block.lines) for (el in line.elements) {
+            val len = el.text.count { it.isLetterOrDigit() }
+            chars += len
+            val c = el.confidence
+            if (c != null && c > 0f) { weighted += c * len; scoredChars += len }
+        }
+        val (lines, hints) = extractOrderedSpatialLines(text)
+        return PageOcr(lines, hints, if (scoredChars > 0) weighted / scoredChars else null, chars, rotation)
+    }
+
+    /** Adds lines from a second OCR pass only when they are not a slightly different reading of a line we already have. */
+    private fun mergeWithoutNearDuplicates(target: MutableList<String>, extra: List<String>) {
+        for (line in extra) {
+            val key = line.uppercase().replace(" ", "")
+            val dup = target.any { existing ->
+                val k = existing.uppercase().replace(" ", "")
+                k == key || (k.length >= 6 && key.length >= 6 &&
+                    NameResolutionEngine.jaroWinklerSimilarity(k, key) >= 0.92)
+            }
+            if (!dup) target.add(line)
+        }
+    }
+
+    private fun rotate(src: Bitmap, degrees: Int): Bitmap {
+        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
     private fun scaleBitmap(src: Bitmap): Bitmap {

@@ -49,7 +49,7 @@ object DocumentParserEngine {
     private val PINCODE_REGEX = Regex("\\b([1-8][0-9]{5})\\b")
 
     fun parseDocumentText(rawInput: String): ParsedDocumentPayload {
-        val cleanText = rawInput.trim()
+        val cleanText = normalizeMonthNameDates(rawInput.trim())
         val upper = cleanText.uppercase()
         val allLines = cleanText.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val visibleLines = allLines.filter { !it.startsWith("SPATIAL_") && !it.startsWith("QR_") }
@@ -450,6 +450,7 @@ object DocumentParserEngine {
             val ku = k.uppercase()
             val m = dateRegex.find(v) ?: continue
             val iso = "${m.groupValues[3]}-${m.groupValues[2].replace('O', '0')}-${m.groupValues[1].replace('O', '0')}"
+            if (!isRealDate(iso)) continue
             when {
                 ku.contains("EXPIR") || ku.contains("VALID") -> expiry = iso
                 ku.contains("DOB") || ku.contains("BIRTH") -> dob = iso
@@ -465,7 +466,7 @@ object DocumentParserEngine {
             }
             val found = dateRegex.findAll(l).map {
                 "${it.groupValues[3]}-${it.groupValues[2].replace('O', '0')}-${it.groupValues[1].replace('O', '0')}"
-            }.toList()
+            }.filter { isRealDate(it) }.toList()
             if (found.isEmpty()) continue
             when {
                 u.contains("EXPIR") || u.contains("VALID") -> if (expiry == null) expiry = found.last()
@@ -600,5 +601,46 @@ object DocumentParserEngine {
         'O', 'Q', 'D' -> '0'; 'I', 'L' -> '1'; 'Z' -> '2'; 'S' -> '5'; 'B' -> '8'; 'G' -> '6'; else -> c
     }
 
-    fun validateVerhoeffChecksum(digits: String): Boolean = digits.length == 12 && digits.all { it.isDigit() }
+    private val VERHOEFF_D = arrayOf(
+        intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), intArrayOf(1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+        intArrayOf(2, 3, 4, 0, 1, 7, 8, 9, 5, 6), intArrayOf(3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+        intArrayOf(4, 0, 1, 2, 3, 9, 5, 6, 7, 8), intArrayOf(5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+        intArrayOf(6, 5, 9, 8, 7, 1, 0, 4, 3, 2), intArrayOf(7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+        intArrayOf(8, 7, 6, 5, 9, 3, 2, 1, 0, 4), intArrayOf(9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+    )
+    private val VERHOEFF_P = arrayOf(
+        intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), intArrayOf(1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+        intArrayOf(5, 8, 0, 3, 7, 9, 6, 1, 4, 2), intArrayOf(8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+        intArrayOf(9, 4, 5, 3, 1, 2, 6, 8, 7, 0), intArrayOf(4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+        intArrayOf(2, 7, 9, 3, 8, 0, 6, 4, 1, 5), intArrayOf(7, 0, 4, 6, 9, 1, 3, 2, 5, 8)
+    )
+
+    /**
+     * Real Verhoeff check (the national ID's last digit is a Verhoeff checksum). The previous
+     * version accepted any 12 digits, so OCR misreads were reported as "verified".
+     */
+    fun validateVerhoeffChecksum(digits: String): Boolean {
+        if (digits.length != 12 || !digits.all { it.isDigit() } || digits[0] in "01") return false
+        var c = 0
+        digits.reversed().forEachIndexed { i, ch -> c = VERHOEFF_D[c][VERHOEFF_P[i % 8][ch - '0']] }
+        return c == 0
+    }
+
+    private val MONTHS = mapOf(
+        "JAN" to "01", "FEB" to "02", "MAR" to "03", "APR" to "04", "MAY" to "05", "JUN" to "06",
+        "JUL" to "07", "AUG" to "08", "SEP" to "09", "SEPT" to "09", "OCT" to "10", "NOV" to "11", "DEC" to "12"
+    )
+    private val MONTH_NAME_DATE = Regex(
+        "\\b([0-3]?[0-9])[\\s./-]*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEPT|SEP|OCT|NOV|DEC)[A-Z]*[\\s.,/-]*((?:19|20)[0-9]{2})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** "12 JAN 2030", "12-Jan-2030", "12 January, 2030" -> "12/01/2030" so one date rule handles all. */
+    internal fun normalizeMonthNameDates(text: String): String = MONTH_NAME_DATE.replace(text) { m ->
+        val day = m.groupValues[1].padStart(2, '0')
+        val month = MONTHS[m.groupValues[2].uppercase()] ?: return@replace m.value
+        "$day/$month/${m.groupValues[3]}"
+    }
+
+    private fun isRealDate(iso: String): Boolean = ExpiryDates.parse(iso) != null
 }

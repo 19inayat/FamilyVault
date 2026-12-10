@@ -152,3 +152,28 @@ data class AuditLogEntity(
     @ColumnInfo(name = "prev_hash") val prevHash: String,
     @ColumnInfo(name = "entry_hash") val entryHash: String
 )
+
+/** Records which original file (by SHA-256 of its bytes) produced a document, so re-scans never import it twice. */
+@Entity(
+    tableName = "import_sources",
+    foreignKeys = [
+        ForeignKey(
+            entity = DocumentEntity::class,
+            parentColumns = ["doc_id"],
+            childColumns = ["doc_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["doc_id"]),
+        Index(value = ["source_sha256"], unique = true)
+    ]
+)
+data class ImportSourceEntity(
+    @PrimaryKey(autoGenerate = true)
+    @ColumnInfo(name = "source_id") val sourceId: Long = 0,
+    @ColumnInfo(name = "source_sha256") val sourceSha256: String,
+    @ColumnInfo(name = "doc_id") val docId: Long,
+    @ColumnInfo(name = "relative_path") val relativePath: String,
+    @ColumnInfo(name = "imported_at") val importedAt: Long = System.currentTimeMillis()
+)

@@ -91,6 +91,35 @@ interface VaultDao {
     @Query("UPDATE document_attachments SET file_role = :newRole WHERE doc_id = :docId AND file_role = :currentRole")
     suspend fun relabelAttachments(docId: Long, currentRole: String, newRole: String)
 
+    @Query("SELECT COUNT(*) FROM document_attachments WHERE sha256_hash = :sha")
+    suspend fun countAttachmentsWithHash(sha: String): Int
+
+    @Query("SELECT COALESCE(MAX(page_order), 0) FROM document_attachments WHERE doc_id = :docId")
+    suspend fun maxPageOrder(docId: Long): Int
+
+    // ---- Member merge ----
+    @Query("UPDATE documents SET member_id = :intoId WHERE member_id = :fromId")
+    suspend fun moveDocuments(fromId: Long, intoId: Long): Int
+
+    @Query("UPDATE OR IGNORE member_aliases SET member_id = :intoId WHERE member_id = :fromId")
+    suspend fun moveAliases(fromId: Long, intoId: Long)
+
+    // ---- Folder import ----
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertImportSource(source: ImportSourceEntity): Long
+
+    @Query("SELECT COUNT(*) FROM import_sources WHERE source_sha256 = :sha")
+    suspend fun countImportSource(sha: String): Int
+
+    @Query("SELECT source_sha256 FROM import_sources")
+    suspend fun allImportSourceHashes(): List<String>
+
+    @Query(
+        "SELECT * FROM documents WHERE member_id = :memberId AND doc_sub_type = :subType " +
+            "AND REPLACE(UPPER(document_number), ' ', '') = REPLACE(UPPER(:number), ' ', '') LIMIT 1"
+    )
+    suspend fun findDocumentByNumber(memberId: Long, subType: String, number: String): DocumentEntity?
+
     // ---- History ----
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertDocumentHistory(history: DocumentHistoryEntity): Long

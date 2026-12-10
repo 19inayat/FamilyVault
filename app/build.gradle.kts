@@ -13,9 +13,9 @@ android {
         applicationId = "com.familyvault.app"
         minSdk = 26
         targetSdk = 34
-        // Must stay above 20 (the last CI build installed on devices) so the update installs.
-        versionCode = 21
-        versionName = "0.4.0"
+        // Must keep increasing (v0.4.0 = 21 is installed on devices) (the last CI build installed on devices) so the update installs.
+        versionCode = 22
+        versionName = "0.5.0"
     }
 
     // Release signing is applied by CI with apksigner (key rotation lineage), so Gradle
@@ -61,6 +61,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.4")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     val roomVersion = "2.6.1"
     implementation("androidx.room:room-runtime:$roomVersion")

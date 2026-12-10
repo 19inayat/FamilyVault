@@ -46,7 +46,10 @@ import com.familyvault.app.scanner.ScanAndVoiceProcessor
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.familyvault.app.importer.ImportStagingStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Scan form state, kept above the tab so switching tabs doesn't lose a scan in progress. */
 class ScanDraft {
@@ -89,7 +92,7 @@ class ScanDraft {
 }
 
 @Composable
-fun ScanScreen(activity: MainActivity, repo: VaultRepository, draft: ScanDraft, modifier: Modifier) {
+fun ScanScreen(activity: MainActivity, repo: VaultRepository, draft: ScanDraft, modifier: Modifier, onImportFolder: () -> Unit) {
     val scope = rememberCoroutineScope()
     val crypto = remember { VaultCryptoManager(activity.applicationContext) }
     var mismatch by remember { mutableStateOf<SaveOutcome.NeedsConfirmation?>(null) }
@@ -97,7 +100,11 @@ fun ScanScreen(activity: MainActivity, repo: VaultRepository, draft: ScanDraft, 
     var saving by remember { mutableStateOf(false) }
     val docs by rememberListFlow(repo) { repo.documents() }
 
-    LaunchedEffect(docs) { expiring = repo.expiringDocuments(withinDays = 60) }
+    var waitingForReview by remember { mutableStateOf(0) }
+    LaunchedEffect(docs) {
+        expiring = repo.expiringDocuments(withinDays = 60)
+        waitingForReview = withContext(Dispatchers.IO) { ImportStagingStore(activity).ids().size }
+    }
 
     val scannerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
@@ -162,6 +169,11 @@ fun ScanScreen(activity: MainActivity, repo: VaultRepository, draft: ScanDraft, 
                 },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Scan ID card or certificate", fontWeight = FontWeight.Bold) }
+        }
+        item {
+            OutlinedButton(onClick = onImportFolder, modifier = Modifier.fillMaxWidth()) {
+                Text(if (waitingForReview > 0) "Import folder • $waitingForReview file(s) waiting for review" else "Import existing documents folder")
+            }
         }
         item { Text(draft.banner, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall) }
         item {
